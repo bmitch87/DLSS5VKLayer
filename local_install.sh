@@ -35,6 +35,11 @@ install_file dlssnr-helper "$BINDIR/dlssnr-helper"
 install_file build/native/gui/dlssnr_gui "$BINDIR/dlssnr-gui"
 install_file packaging/dlssnr.desktop "$APP_DIR/dlssnr.desktop"
 
+# The vendored loader the Wine runner copies into its prefix; dlssnr-helper looks for it here.
+mkdir -p "$LIBDIR/dxvk/2.7.1"
+install_file third_party/dxvk/2.7.1/x64/vulkan-1.dll "$LIBDIR/dxvk/2.7.1/vulkan-1.dll"
+install_file third_party/dxvk/2.7.1/LICENSE.txt "$DOCDIR/dxvk-license.txt"
+
 ln -sf ../lib/dlssnr/bin/runner_probe "$BINDIR/dlssnr-runner-probe"
 ln -sf ../lib/dlssnr/bin/dlssnr-shmctl "$BINDIR/dlssnr-shmctl"
 

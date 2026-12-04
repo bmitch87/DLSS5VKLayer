@@ -1094,7 +1094,13 @@ cmd_doctor() {
   fi
 
   printf 'dxvk dll: %s\n' "${dll:-missing}"
-  if [ -n "$dll" ]; then echo "  ok"; else echo "  missing"; ok=1; fi
+  if [ -n "$dll" ]; then
+    echo "  ok"
+  elif [ "$det_runner_type" = "wine" ]; then
+    echo "  missing"; ok=1
+  else
+    echo "  not needed for the $det_runner_type runner"
+  fi
 
   printf 'dxvk config: %s\n' "$DXVK_CONFIG_FILE"
   if [ -s "$DXVK_CONFIG_FILE" ]; then echo "  ok"; else echo "  will be created by start"; fi
