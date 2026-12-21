@@ -744,6 +744,18 @@ cmd_start() {
   export DLSSNR_LOG="$log"
   export DXVK_CONFIG_FILE="$DXVK_CONFIG_FILE"
   export WINEDEBUG="${WINEDEBUG:--all}"
+  # Never inject the Vulkan layer into the helper process itself when the caller's environment
+  # has the layer enabled.
+  export DLSSNR_DISABLE=1
+  export VKLayer_DLSS5=0
+  export VKLAYER_DLSS5=0
+  export DLSSNR_ENABLE=0
+  if [ -n "${DLSSNR_GPU_UUID:-}" ]; then
+    export DLSSNR_GPU_UUID
+  fi
+  if [ -n "${DLSSNR_DMABUF:-}" ]; then
+    export DLSSNR_DMABUF
+  fi
   if [ -n "$binaries" ]; then
     export DLSSNR_BIN_DIR="Z:$binaries"
   fi
