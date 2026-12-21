@@ -204,10 +204,15 @@ Composition::~Composition() {
 }
 
 void Composition::DropAll() {
-    DropImage(_frame);
-    DropImage(_keep);
-    DropImage(_proxy);
-    DropImage(_work);
+    for (uint32_t i = 0; i < kPipeSlots; ++i) {
+        DropImage(_frame[i]);
+        DropImage(_keep[i]);
+        DropImage(_proxy[i]);
+        DropImage(_work[i]);
+        _slotCaptured[i] = false;
+        _slotResolvedWhitePoint[i] = 0.0f;
+        _slotHasResolvedWhitePoint[i] = false;
+    }
     DropImage(_model);
     DropImage(_composed);
     DropImage(_modelNative);
@@ -220,6 +225,8 @@ void Composition::DropAll() {
     _superDown.reset();
     _superSample = false;
     _width = _height = _modelW = _modelH = 0;
+    _slotCount = 0;
+    _lastCapturedSlot = 0;
     _haveModel = false;
     _frameCaptured = false;
     _captureRecorded = false;
@@ -461,7 +468,7 @@ bool Composition::MakeTransportBuffer(HostBuffer& buf, size_t bytes, VkBufferUsa
 // knows the model size) and from SetTransport (which knows the mapping), so a resize and a remap
 // each land on the right rebuild.
 void Composition::EnsureTransport() {
-    if (!_frame.image) return;
+    if (!_frame[0].image) return;
     const size_t bytes = ModelBytes();
     if (_download.buffer && _download.hostPtr == _transportIn && _download.size >= bytes &&
         _upload.buffer && _upload.hostPtr == _transportOut && _upload.size >= bytes)
@@ -694,8 +701,33 @@ void Composition::ModelExtent(uint32_t width, uint32_t height, const FrameSettin
     modelH = scaled(height);
 }
 
+bool Composition::NeedsRebuild(uint32_t width, uint32_t height, VkFormat swapchainFormat,
+                               const FrameSettings& s, bool linearHdr, bool hdrProxy,
+                               uint32_t hdrTransfer, bool pipeline) const {
+    if (!_usable) return true;
+    if (CompositionFormat(swapchainFormat) == VK_FORMAT_UNDEFINED) return true;
+    uint32_t modelW = 0, modelH = 0;
+    ModelExtent(width, height, s, modelW, modelH);
+    if (hdrProxy) {
+        VkFormatProperties fp16{};
+        _instance->vkGetPhysicalDeviceFormatProperties(_physicalDevice, VK_FORMAT_R16G16B16A16_SFLOAT, &fp16);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                                   VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((fp16.optimalTilingFeatures & need) != need) {
+            hdrProxy = false;
+            hdrTransfer = 0;
+        }
+    }
+    if (!hdrProxy) hdrTransfer = 0;
+    const uint32_t wantSlots = pipeline ? kPipeSlots : 1u;
+    return !(_width == width && _height == height && _swapchainFormat == swapchainFormat &&
+             _modelW == modelW && _modelH == modelH && _linearHdr == linearHdr && _hdrProxy == hdrProxy &&
+             _hdrTransfer == hdrTransfer && _scalerFilter == s.downscaler &&
+             _slotCount == wantSlots && _frame[0].image);
+}
+
 bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFormat, const FrameSettings& s,
-                          bool linearHdr, bool hdrProxy, uint32_t hdrTransfer) {
+                          bool linearHdr, bool hdrProxy, uint32_t hdrTransfer, bool pipeline) {
     if (!_usable) return false;
 
     VkFormat work = CompositionFormat(swapchainFormat);
@@ -770,16 +802,20 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
             hdrTransfer = 0;
         }
     }
+    if (!hdrProxy) hdrTransfer = 0;
 
+    const uint32_t wantSlots = pipeline ? kPipeSlots : 1u;
     if (_width == width && _height == height && _swapchainFormat == swapchainFormat &&
         _modelW == modelW && _modelH == modelH && _linearHdr == linearHdr && _hdrProxy == hdrProxy &&
-        _hdrTransfer == hdrTransfer && _scalerFilter == s.downscaler && _frame.image)
+        _hdrTransfer == hdrTransfer && _scalerFilter == s.downscaler &&
+        _slotCount == wantSlots && _frame[0].image)
         return true;
 
-    Log("[comp] building %ux%u, model %ux%u, %s%s%s", width, height, modelW, modelH,
+    Log("[comp] building %ux%u, model %ux%u, %s%s%s%s", width, height, modelW, modelH,
         linearHdr ? "linear HDR" : "display-referred",
         hdrProxy ? (hdrTransfer ? ", float16 proxy (PQ in)" : ", float16 proxy") : "",
-        superSample ? " (supersampling)" : "");
+        superSample ? " (supersampling)" : "",
+        wantSlots > 1 ? " (pipelined)" : "");
 
     if (superSample) {
         // Said out loud because it is the transport, not the GPU, that decides whether this is
@@ -800,19 +836,22 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
     // swapchain image instead -- and on a repaint that image holds the previous composed output, so
     // the edit lands on top of the edit. Resetting the settings on a paused picture did exactly that,
     // because a reset changes the model's raster.
-    const bool keepFrame = _frameCaptured && _frame.image && _width == width && _height == height &&
+    const uint32_t keepSlot = _lastCapturedSlot < kPipeSlots ? _lastCapturedSlot : 0u;
+    const bool keepFrame = _frameCaptured && _frame[keepSlot].image && _width == width && _height == height &&
                            _workFormat == work;
     Image savedFrame{};
     if (keepFrame) {
-        savedFrame = _frame;
-        _frame = Image{};   // detached, so DropAll leaves it alone
+        savedFrame = _frame[keepSlot];
+        _frame[keepSlot] = Image{};   // detached, so DropAll leaves it alone
     }
 
     DropAll();
 
     if (keepFrame) {
-        _frame = savedFrame;
+        _frame[0] = savedFrame;
         _frameCaptured = true;
+        _slotCaptured[0] = true;
+        _lastCapturedSlot = 0;
     }
 
     _swapchainFormat = swapchainFormat;
@@ -832,12 +871,18 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
     const VkImageUsageFlags src = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const VkImageUsageFlags dst = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    const bool ok =
-        (keepFrame || MakeImage(_frame, width, height, work, sampled | dst)) &&
-        MakeImage(_keep, width, height, _keepFormat, sampled | storage) &&
-        MakeImage(_proxy, width, height, proxyFormat, sampled | storage | src) &&
-        MakeImage(_model, modelW, modelH, proxyFormat, sampled | src | dst) &&
-        MakeImage(_composed, width, height, work, storage | src);
+    const bool needWork = (modelW != width || modelH != height);
+    bool ok = true;
+    for (uint32_t i = 0; i < wantSlots && ok; ++i) {
+        ok = ok && ((i == 0 && keepFrame) || MakeImage(_frame[i], width, height, work, sampled | dst));
+        ok = ok && MakeImage(_keep[i], width, height, _keepFormat, sampled | storage);
+        ok = ok && MakeImage(_proxy[i], width, height, proxyFormat, sampled | storage | src);
+        if (needWork) {
+            ok = ok && MakeImage(_work[i], modelW, modelH, proxyFormat, sampled | storage | src);
+        }
+    }
+    ok = ok && MakeImage(_model, modelW, modelH, proxyFormat, sampled | src | dst) &&
+         MakeImage(_composed, width, height, work, storage | src);
 
     // The transport pair is sized to the model raster and rebuilt against whatever mapping is
     // currently pointed at it -- the shared-memory regions when there are any, staging otherwise.
@@ -858,9 +903,7 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
          MakeMeterState());
 
-    const bool needWork = (modelW != width || modelH != height);
-    const bool okWork = !needWork || MakeImage(_work, modelW, modelH, proxyFormat,
-                                               sampled | storage | src);
+    const bool okWork = true;
 
     // The averaged answer, and the two filters that get there. Built only when supersampling.
     bool okSuper = true;
@@ -889,6 +932,7 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
     _height = height;
     _modelW = modelW;
     _modelH = modelH;
+    _slotCount = wantSlots;
     _superSample = superSample;
     _scalerFilter = s.downscaler;
     _reason.clear();
@@ -945,8 +989,8 @@ bool Composition::ImportProxy(int fd, uint32_t w, uint32_t h) {
         return false;
     }
     // A new descriptor is a new image -- a restarted helper names a fresh buffer behind the same
-    // raster -- so the old import goes away first. Nothing of ours may be in flight against it.
-    if (_proxyXfer.image && _vk->vkDeviceWaitIdle) _vk->vkDeviceWaitIdle(_device);
+    // raster -- so the old import goes away first. Callers wait their own command fences before
+    // re-importing so no global vkDeviceWaitIdle is needed across unrelated application queues.
     DropImage(_proxyXfer);
 
     // The proxy is the helper's memory; this device only ever writes it, and the helper reads it
@@ -1007,9 +1051,8 @@ bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
         if (fd >= 0) close(fd);
         return false;
     }
-    // As with the proxy: a new descriptor names a new image, and the old import must not outlive
-    // it. The wait covers the resolve that may still be sampling the old surface.
-    if (_answerXfer.image && _vk->vkDeviceWaitIdle) _vk->vkDeviceWaitIdle(_device);
+    // As with the proxy: callers wait their own command fences before re-importing so no global
+    // vkDeviceWaitIdle is needed across unrelated application queues.
     DropImage(_answerXfer);
 
     // The image is created first so its memory requirements say what the import needs; the fd is
@@ -1065,10 +1108,8 @@ bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
 }
 
 void Composition::DropXfer() {
-    // The answer surface is sampled by submitted resolves, so nothing may be in flight when it
-    // goes away. This runs on channel loss and on teardown, not per frame -- the wait is free.
-    if ((_proxyXfer.image || _answerXfer.image) && _vk && _vk->vkDeviceWaitIdle)
-        _vk->vkDeviceWaitIdle(_device);
+    // Callers wait their own command fences (or device idle on vkDestroyDevice) before dropping
+    // composition surfaces, so DropXfer never stalls unrelated application queues.
     DropImage(_proxyXfer);
     DropImage(_answerXfer);
 }
@@ -1201,15 +1242,56 @@ DlssNrConstants Composition::BaseConstants(const FrameSettings& s) const {
     return c;
 }
 
+void Composition::CopyProxyToDmaBuf(VkCommandBuffer cb, const Image& source) {
+    // Acquire from FOREIGN: the helper was the last user of this memory and released it back
+    // before processing on, so the layout it reports is UNDEFINED and its caches are flushed.
+    VkImageMemoryBarrier pacq{};
+    pacq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pacq.srcAccessMask = 0;
+    pacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pacq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    pacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pacq.image = _proxyXfer.image;
+    pacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, nullptr, 0, nullptr, 1, &pacq);
+    _proxyXfer.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    VkImageCopy copy{};
+    copy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.extent = { _modelW, _modelH, 1 };
+    _vk->vkCmdCopyImage(cb, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _proxyXfer.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+    // Release to FOREIGN: the helper's driver acquires from the same domain before it reads.
+    Transition(cb, _proxyXfer, VK_IMAGE_LAYOUT_GENERAL);
+    VkImageMemoryBarrier rel{};
+    rel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    rel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    rel.dstAccessMask = 0;
+    rel.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    rel.image = _proxyXfer.image;
+    rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                              0, 0, nullptr, 0, nullptr, 1, &rel);
+    _proxyXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
 // ---------------------------------------------------------------------------
 // Leg 1: the frame the model is shown
 // ---------------------------------------------------------------------------
 bool Composition::RecordRestore(VkCommandBuffer cb, VkImage swapchainImage) {
-    if (!_usable || !_frame.image || !_frameCaptured) return false;
-    Transition(cb, _frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const uint32_t slot = _lastCapturedSlot < _slotCount ? _lastCapturedSlot : 0u;
+    if (!_usable || slot >= _slotCount || !_frame[slot].image || !_frameCaptured) return false;
+    Transition(cb, _frame[slot], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     TransitionSwapchain(cb, swapchainImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    CopyWholeImage(cb, _frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
+    CopyWholeImage(cb, _frame[slot].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, _width, _height);
     // Back to what the presentation engine requires, on every path out.
     TransitionSwapchain(cb, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1217,8 +1299,9 @@ bool Composition::RecordRestore(VkCommandBuffer cb, VkImage swapchainImage) {
     return true;
 }
 
-bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s) {
-    if (!_usable || !_frame.image) return false;
+bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s,
+                                uint32_t slot, bool transferOut) {
+    if (!_usable || slot >= _slotCount || !_frame[slot].image) return false;
 
     // Frame hold, on the edge rather than the level, so the white point is snapshotted once at the
     // moment it comes on rather than re-read every frame it stays on. The snapshot comes from the
@@ -1243,8 +1326,8 @@ bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, cons
     if (!freeze) {
         TransitionSwapchain(cb, swapchainImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        Transition(cb, _frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        CopyWholeImage(cb, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _frame.image,
+        Transition(cb, _frame[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        CopyWholeImage(cb, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _frame[slot].image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, _width, _height);
 
         // Straight back, so that every path out of this leg -- including the ones that give up --
@@ -1252,18 +1335,23 @@ bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, cons
         TransitionSwapchain(cb, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         _frameCaptured = true;
+        _slotCaptured[slot] = true;
+        _lastCapturedSlot = slot;
     }
 
-    Transition(cb, _frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    Transition(cb, _proxy, VK_IMAGE_LAYOUT_GENERAL);
-    Transition(cb, _keep, VK_IMAGE_LAYOUT_GENERAL);
+    Image& srcFrame = (freeze && _lastCapturedSlot < _slotCount && _frame[_lastCapturedSlot].image)
+                          ? _frame[_lastCapturedSlot]
+                          : _frame[slot];
+    Transition(cb, srcFrame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Transition(cb, _proxy[slot], VK_IMAGE_LAYOUT_GENERAL);
+    Transition(cb, _keep[slot], VK_IMAGE_LAYOUT_GENERAL);
 
     DlssNrConstants enc = BaseConstants(s);
     enc.Mode = DlssNrMode_Encode;
     enc.Width = _width;
     enc.Height = _height;
-    if (!_pass->Dispatch(cb, enc, _width, _height, _frame.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                         _proxy.view, _keep.view))
+    if (!_pass->Dispatch(cb, enc, _width, _height, srcFrame.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                         _proxy[slot].view, _keep[slot].view))
         return false;
 
     // The meter, measured off the untouched copy and never off anything this pass writes. That
@@ -1276,14 +1364,14 @@ bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, cons
     // a four-byte copy into its own constant block (RecordCompose). The 128-byte mirror the transfer
     // copies at the end is for the CPU's frame-hold snapshot and status field only.
     if (_meter.image && _meterGpu) {
-        Transition(cb, _keep, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Transition(cb, _keep[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         Transition(cb, _meter, VK_IMAGE_LAYOUT_GENERAL);
 
         DlssNrConstants meter = BaseConstants(s);
         meter.Mode = DlssNrMode_Calibrate;
         meter.Width = kDlssNrMeterGrid;
         meter.Height = kDlssNrMeterGrid;
-        if (_pass->Dispatch(cb, meter, kDlssNrMeterGrid, kDlssNrMeterGrid, _keep.view, VK_NULL_HANDLE,
+        if (_pass->Dispatch(cb, meter, kDlssNrMeterGrid, kDlssNrMeterGrid, _keep[slot].view, VK_NULL_HANDLE,
                             VK_NULL_HANDLE, VK_NULL_HANDLE, _meter.view, VK_NULL_HANDLE)) {
             if (!_meterStateCleared) {
                 _vk->vkCmdFillBuffer(cb, _meterState, 0, VK_WHOLE_SIZE, 0);
@@ -1319,18 +1407,18 @@ bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, cons
             const VkBufferCopy mirror{ 0, 0, kMeterStateBytes };
             _vk->vkCmdCopyBuffer(cb, _meterState, _meterMirror.buffer, 1, &mirror);
         }
-        Transition(cb, _keep, VK_IMAGE_LAYOUT_GENERAL);
+        Transition(cb, _keep[slot], VK_IMAGE_LAYOUT_GENERAL);
     }
 
     // What the model is actually handed: the full-resolution proxy, or a reduction of it.
-    Image* source = &_proxy;
-    if (_work.image) {
-        Transition(cb, _proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cb, _work, VK_IMAGE_LAYOUT_GENERAL);
+    Image* source = &_proxy[slot];
+    if (_work[slot].image) {
+        Transition(cb, _proxy[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Transition(cb, _work[slot], VK_IMAGE_LAYOUT_GENERAL);
 
         if (_superSample) {
             // Enlarge, so the model has more pixels to synthesise into than the frame has.
-            if (!_superUp->Dispatch(cb, _proxy.view, _work.view, _width, _height, _modelW, _modelH))
+            if (!_superUp->Dispatch(cb, _proxy[slot].view, _work[slot].view, _width, _height, _modelW, _modelH))
                 return false;
         } else {
             // Reduce, with the module's own area filter -- the model then works on fewer pixels and
@@ -1339,121 +1427,178 @@ bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, cons
             down.Mode = DlssNrMode_Downsample;
             down.Width = _modelW;
             down.Height = _modelH;
-            if (!_pass->Dispatch(cb, down, _modelW, _modelH, _proxy.view, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                 VK_NULL_HANDLE, _work.view, VK_NULL_HANDLE))
+            if (!_pass->Dispatch(cb, down, _modelW, _modelH, _proxy[slot].view, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                 VK_NULL_HANDLE, _work[slot].view, VK_NULL_HANDLE))
                 return false;
         }
-        source = &_work;
+        source = &_work[slot];
     }
 
+    Transition(cb, *source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    if (!transferOut) return true;
+
+    // dma-buf: the proxy goes to the exportable image and is released to the other process's
+    // driver, which sees it as a foreign consumer. The host transport is skipped entirely -- the
+    // bytes never leave VRAM.
+    if (ProxyActive()) {
+        CopyProxyToDmaBuf(cb, *source);
+        return true;
+    }
+
+    VkBufferImageCopy region{};
+    region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    region.imageExtent = { _modelW, _modelH, 1 };
+    _vk->vkCmdCopyImageToBuffer(cb, source->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _download.buffer, 1,
+                                &region);
+    return true;
+}
+
+bool Composition::RecordTransferExchange(VkCommandBuffer cb, uint32_t curSlot, bool uploadModel,
+                                         bool uploadFromFd) {
+    if (!_usable || curSlot >= _slotCount || !_proxy[curSlot].image) return false;
+
+    Image* source = _work[curSlot].image ? &_work[curSlot] : &_proxy[curSlot];
     Transition(cb, *source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
     VkBufferImageCopy region{};
     region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     region.imageExtent = { _modelW, _modelH, 1 };
 
-    // dma-buf: the proxy goes to the exportable image and is released to the other process's
-    // driver, which sees it as a foreign consumer. The host transport is skipped entirely -- the
-    // bytes never leave VRAM.
+    // Copy current slot's encoded proxy to the transport surface/buffer.
     if (ProxyActive()) {
-        // Acquire from FOREIGN: the helper was the last user of this memory and released it back
-        // before processing on, so the layout it reports is UNDEFINED and its caches are flushed.
-        VkImageMemoryBarrier pacq{};
-        pacq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        pacq.srcAccessMask = 0;
-        pacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        pacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        pacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        pacq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-        pacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        pacq.image = _proxyXfer.image;
-        pacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  0, 0, nullptr, 0, nullptr, 1, &pacq);
-        _proxyXfer.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        VkImageCopy copy{};
-        copy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        copy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        copy.extent = { _modelW, _modelH, 1 };
-        _vk->vkCmdCopyImage(cb, source->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _proxyXfer.image,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-
-        // Release to FOREIGN: the helper's driver acquires from the same domain before it reads.
-        Transition(cb, _proxyXfer, VK_IMAGE_LAYOUT_GENERAL);
-        VkImageMemoryBarrier rel{};
-        rel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        rel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        rel.dstAccessMask = 0;
-        rel.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-        rel.image = _proxyXfer.image;
-        rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                  0, 0, nullptr, 0, nullptr, 1, &rel);
-        _proxyXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        // The helper reads this image through the fd on exactly the frame the flag was set for,
-        // and the flag is set when and only when this branch runs, so the host transport stays
-        // untouched. One decision, one surface, one frame.
-        return true;
+        CopyProxyToDmaBuf(cb, *source);
+    } else {
+        _vk->vkCmdCopyImageToBuffer(cb, source->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    _download.buffer, 1, &region);
+        VkBufferMemoryBarrier dlBarrier{};
+        dlBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        dlBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        dlBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        dlBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        dlBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        dlBarrier.buffer = _download.buffer;
+        dlBarrier.offset = 0;
+        dlBarrier.size = VK_WHOLE_SIZE;
+        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                  0, 0, nullptr, 1, &dlBarrier, 0, nullptr);
     }
 
-    _vk->vkCmdCopyImageToBuffer(cb, source->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _download.buffer, 1,
-                                &region);
+    // Load previous frame's model answer into _model so the helper can immediately overwrite the
+    // shared transport with curSlot's evaluation while leg 2 resolves the previous frame.
+    if (uploadModel) {
+        if (uploadFromFd && AnswerImported()) {
+            VkImageMemoryBarrier acq{};
+            acq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            acq.srcAccessMask = 0;
+            acq.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            acq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            acq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            acq.image = _answerXfer.image;
+            acq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &acq);
+            _answerXfer.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+            Transition(cb, _model, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageCopy cp{};
+            cp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            cp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            cp.extent = { _modelW, _modelH, 1 };
+            _vk->vkCmdCopyImage(cb, _answerXfer.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                _model.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+            Transition(cb, _model, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+            VkImageMemoryBarrier rel{};
+            rel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            rel.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            rel.dstAccessMask = 0;
+            rel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            rel.image = _answerXfer.image;
+            rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &rel);
+            _answerXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        } else {
+            VkBufferMemoryBarrier ulBarrier{};
+            ulBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            ulBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+            ulBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            ulBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ulBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ulBarrier.buffer = _upload.buffer;
+            ulBarrier.offset = 0;
+            ulBarrier.size = VK_WHOLE_SIZE;
+            _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      0, 0, nullptr, 1, &ulBarrier, 0, nullptr);
+            Transition(cb, _model, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            _vk->vkCmdCopyBufferToImage(cb, _upload.buffer, _model.image,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            Transition(cb, _model, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+
     return true;
 }
 
 // ---------------------------------------------------------------------------
 // Leg 2: the model's answer, composed back
 // ---------------------------------------------------------------------------
-bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s) {
-    if (!_usable || !_composed.image) return false;
+bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s,
+                                uint32_t slot, bool modelPreloaded) {
+    if (!_usable || !_composed.image || slot >= _slotCount || !_keep[slot].image) return false;
 
     // dma-buf: the answer is already device memory this process can read -- the helper released it
     // before it answered, and the sequence handshake ordered that before this submit. No upload.
     // The flag is the layer's own decision from before the request went out, so it and the helper
-    // agree on which surface holds this frame's answer.
-    const bool dmaAnswer = AnswerViaFd();
+    // agree on which surface holds this frame's answer. When modelPreloaded is true,
+    // RecordTransferExchange has already moved the answer into _model.
+    const bool dmaAnswer = !modelPreloaded && AnswerViaFd();
     const bool rawCopy = s.compositionBypass != 0 && s.compareMode == 0 && !_capture.Active() &&
                          !_superSample && !_hdrProxy && !_linearHdr &&
                          _modelW == _width && _modelH == _height &&
                          (dmaAnswer ? _answerXfer.format : _model.format) == _workFormat;
-    if (dmaAnswer) {
-        // Acquire from FOREIGN, then into the layout the resolve samples in. The first barrier's
-        // old layout is the one the exporter left it in; the image's own tracking says UNDEFINED
-        // because this device has never written it, which is exactly the state an import starts in.
-        VkImageMemoryBarrier acq{};
-        acq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        acq.srcAccessMask = 0;
-        acq.dstAccessMask = rawCopy ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
-        acq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        acq.newLayout = rawCopy ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-        acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        acq.image = _answerXfer.image;
-        acq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                  rawCopy ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                  0, 0, nullptr, 0, nullptr, 1, &acq);
-        _answerXfer.layout = rawCopy ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    } else {
-        Transition(cb, _model, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkBufferImageCopy region{};
-        region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        region.imageExtent = { _modelW, _modelH, 1 };
-        _vk->vkCmdCopyBufferToImage(cb, _upload.buffer, _model.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                                    &region);
-        Transition(cb, _model, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!modelPreloaded) {
+        if (dmaAnswer) {
+            // Acquire from FOREIGN, then into the layout the resolve samples in. The first barrier's
+            // old layout is the one the exporter left it in; the image's own tracking says UNDEFINED
+            // because this device has never written it, which is exactly the state an import starts in.
+            VkImageMemoryBarrier acq{};
+            acq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            acq.srcAccessMask = 0;
+            acq.dstAccessMask = rawCopy ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+            acq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            acq.newLayout = rawCopy ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            acq.image = _answerXfer.image;
+            acq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                      rawCopy ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                      0, 0, nullptr, 0, nullptr, 1, &acq);
+            _answerXfer.layout = rawCopy ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else {
+            Transition(cb, _model, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy region{};
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            region.imageExtent = { _modelW, _modelH, 1 };
+            _vk->vkCmdCopyBufferToImage(cb, _upload.buffer, _model.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                        &region);
+            Transition(cb, _model, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
     }
 
     // When the model worked above the frame its answer is averaged back to native first, and the
     // composition then sees a native proxy against a native answer -- which is what it should see,
     // because from its point of view the model effectively ran at the frame's own resolution.
     Image* answer = dmaAnswer ? &_answerXfer : &_model;
-    Image* source = _work.image ? &_work : &_proxy;
+    Image* source = _work[slot].image ? &_work[slot] : &_proxy[slot];
     if (rawCopy) {
         Transition(cb, *answer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         TransitionSwapchain(cb, swapchainImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -1485,11 +1630,11 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
             return false;
         Transition(cb, _modelNative, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         answer = &_modelNative;
-        source = &_proxy;
+        source = &_proxy[slot];
     }
 
     Transition(cb, *source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    Transition(cb, _keep, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Transition(cb, _keep[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Transition(cb, _composed, VK_IMAGE_LAYOUT_GENERAL);
 
     DlssNrConstants res = BaseConstants(s);
@@ -1502,25 +1647,31 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
     // the constant slot this dispatch is about to take, over the placeholder the host wrote. The
     // host memcpy ran before submit, so this transfer write is the last writer ahead of the
     // dispatch's uniform read, and the barrier states that.
+    // In pipelined mode, _meterState has already moved on to the newer frame, so use the exact
+    // resolved value latched from _meterMirror when this slot's capture finished.
     if (_meterGpu && s.whitePointSource == kWhitePointMeasured) {
-        const VkDeviceSize slotOff = _pass->ConstantSlotStride() * _pass->NextConstantSlot() +
-                                     offsetof(DlssNrConstants, WhitePoint);
-        const VkBufferCopy patch{ kMeterResolvedOffset, slotOff, sizeof(float) };
-        _vk->vkCmdCopyBuffer(cb, _meterState, _pass->ConstantBuffer(), 1, &patch);
-        VkBufferMemoryBarrier b{};
-        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        b.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.buffer = _pass->ConstantBuffer();
-        b.offset = slotOff;
-        b.size = sizeof(float);
-        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                  0, 0, nullptr, 1, &b, 0, nullptr);
+        if (modelPreloaded) {
+            if (_slotHasResolvedWhitePoint[slot]) res.WhitePoint = _slotResolvedWhitePoint[slot];
+        } else {
+            const VkDeviceSize slotOff = _pass->ConstantSlotStride() * _pass->NextConstantSlot() +
+                                         offsetof(DlssNrConstants, WhitePoint);
+            const VkBufferCopy patch{ kMeterResolvedOffset, slotOff, sizeof(float) };
+            _vk->vkCmdCopyBuffer(cb, _meterState, _pass->ConstantBuffer(), 1, &patch);
+            VkBufferMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.buffer = _pass->ConstantBuffer();
+            b.offset = slotOff;
+            b.size = sizeof(float);
+            _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                      0, 0, nullptr, 1, &b, 0, nullptr);
+        }
     }
 
-    if (!_pass->Dispatch(cb, res, _width, _height, source->view, answer->view, _keep.view, VK_NULL_HANDLE,
+    if (!_pass->Dispatch(cb, res, _width, _height, source->view, answer->view, _keep[slot].view, VK_NULL_HANDLE,
                          _composed.view, VK_NULL_HANDLE))
         return false;
 
@@ -1554,12 +1705,15 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
     if (_capture.Active()) {
         const size_t bytes = size_t(_width) * _height * (_workFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
         if (_captureBuf.buffer || MakeHostBuffer(_captureBuf, bytes * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
-            Transition(cb, _frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            Image& capFrame = (_slotCaptured[slot] && _frame[slot].image)
+                                  ? _frame[slot]
+                                  : _frame[_lastCapturedSlot < _slotCount ? _lastCapturedSlot : 0u];
+            Transition(cb, capFrame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             Transition(cb, _composed, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             VkBufferImageCopy r{};
             r.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
             r.imageExtent = { _width, _height, 1 };
-            _vk->vkCmdCopyImageToBuffer(cb, _frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            _vk->vkCmdCopyImageToBuffer(cb, capFrame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                         _captureBuf.buffer, 1, &r);
             r.bufferOffset = bytes;
             _vk->vkCmdCopyImageToBuffer(cb, _composed.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1569,7 +1723,7 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
     }
 
     // The keep is written by the next encode, so it goes back to where that dispatch expects it.
-    Transition(cb, _keep, VK_IMAGE_LAYOUT_GENERAL);
+    Transition(cb, _keep[slot], VK_IMAGE_LAYOUT_GENERAL);
     return true;
 }
 
@@ -1590,11 +1744,15 @@ void Composition::WriteCapturedFrame() {
 // against its own brightest tile, since the units are the game's and there is no absolute scale.
 // A rejected reading carries the previous answer forward on the GPU, so the value here never needs
 // to be zeroed by a dark or torn frame.
-void Composition::ConsumeMeter() {
+void Composition::ConsumeMeter(uint32_t slot) {
     if (!_meterGpu || !_meterMirror.mapped) return;
     const float* mirror = (const float*) _meterMirror.mapped;
     _measuredWhitePoint = mirror[1];
     _meterSteadiness = mirror[3];
+    if (slot < kPipeSlots) {
+        _slotResolvedWhitePoint[slot] = mirror[2];
+        _slotHasResolvedWhitePoint[slot] = (mirror[2] > 0.0f);
+    }
 }
 
 }  // namespace dlssnr
