@@ -710,13 +710,24 @@ cmd_start() {
   runner="$runner_path"
   case "$runner_type" in
     proton)
-      if [ ! -x "$runner" ]; then
+      if [ -d "$runner" ]; then
+        echo "error: proton runner path is a directory, not an executable: $runner" >&2
+        if [ -f "$runner/proton" ]; then
+          echo "       did you mean: $runner/proton" >&2
+        fi
+        return 1
+      fi
+      if [ ! -f "$runner" ] || [ ! -x "$runner" ]; then
         echo "error: proton runner not executable: $runner" >&2
         return 1
       fi
       ;;
     wine)
-      if [ ! -x "$runner" ]; then
+      if [ -d "$runner" ]; then
+        echo "error: wine runner path is a directory, not an executable: $runner" >&2
+        return 1
+      fi
+      if [ ! -f "$runner" ] || [ ! -x "$runner" ]; then
         echo "error: wine runner not executable: $runner" >&2
         return 1
       fi
@@ -1081,7 +1092,18 @@ cmd_doctor() {
   if [ -n "$helper" ]; then echo "  ok"; else echo "  missing"; ok=1; fi
 
   printf 'runner: %s %s\n' "$det_runner_type" "$det_runner_path"
-  if [ -x "$det_runner_path" ]; then echo "  ok"; else echo "  missing/not executable"; ok=1; fi
+  if [ -d "$det_runner_path" ]; then
+    echo "  error -- path is a directory, not an executable"
+    if [ "$det_runner_type" = "proton" ] && [ -f "$det_runner_path/proton" ]; then
+      echo "           did you mean: ${det_runner_path%/}/proton"
+    fi
+    ok=1
+  elif [ -f "$det_runner_path" ] && [ -x "$det_runner_path" ]; then
+    echo "  ok"
+  else
+    echo "  missing/not executable"
+    ok=1
+  fi
 
   printf 'prefix: %s\n' "$det_prefix"
   if [ -d "$det_prefix/drive_c" ]; then
