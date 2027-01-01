@@ -279,31 +279,31 @@ static bool HasDeviceExt(VkPhysicalDevice phys, const char* name) {
     return false;
 }
 
-static std::string FormatGpuUuid(const uint8_t uuid[VK_UUID_SIZE]) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf),
+static void FormatGpuUuid(const uint8_t uuid[VK_UUID_SIZE], char out[64]) {
+    std::snprintf(out, 64,
                   "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
                   uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
                   uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
-    return buf;
 }
 
-static bool NormalizeGpuUuid(const char* raw, std::string& outHex) {
+static bool NormalizeGpuUuid(const char* raw, char outHex[33]) {
     if (!raw || !*raw) return false;
-    std::string s(raw);
-    if (s.size() >= 4 && (s[0] == 'G' || s[0] == 'g') && (s[1] == 'P' || s[1] == 'p') &&
-        (s[2] == 'U' || s[2] == 'u') && s[3] == '-') {
-        s.erase(0, 4);
+    const char* p = raw;
+    if ((p[0] == 'G' || p[0] == 'g') && (p[1] == 'P' || p[1] == 'p') &&
+        (p[2] == 'U' || p[2] == 'u') && p[3] == '-') {
+        p += 4;
     }
-    outHex.clear();
-    outHex.reserve(32);
-    for (char ch : s) {
+    size_t n = 0;
+    for (; *p; ++p) {
+        char ch = *p;
         if (ch == '-' || ch == ' ' || ch == '\t') continue;
         if (ch >= 'A' && ch <= 'F') ch = char(ch - 'A' + 'a');
         if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
-        outHex.push_back(ch);
+        if (n >= 32) return false;
+        outHex[n++] = ch;
     }
-    return outHex.size() == 32;
+    outHex[n] = '\0';
+    return n == 32;
 }
 
 static bool CreateContext(VkCtx& c) {
@@ -364,16 +364,15 @@ static bool CreateContext(VkCtx& c) {
     vkEnumeratePhysicalDevices(c.instance, &devCount, phys.data());
 
     const char* wantUuidRaw = getenv("DLSSNR_GPU_UUID");
-    std::string wantUuidHex;
+    char wantUuidHex[33] = {};
     const bool wantUuid = wantUuidRaw && *wantUuidRaw && NormalizeGpuUuid(wantUuidRaw, wantUuidHex);
     if (wantUuidRaw && *wantUuidRaw && !wantUuid) {
         Log("[helper] ignoring invalid DLSSNR_GPU_UUID='%s'", wantUuidRaw);
     }
 
     VkPhysicalDevice firstCapable = VK_NULL_HANDLE;
-    std::string firstCapableName;
-    std::string firstCapableUuid;
-    std::string chosenUuid;
+    char firstCapableName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
+    char firstCapableUuid[64] = {};
     c.nvidiaDeviceCount = 0;
     for (auto p : phys) {
         VkPhysicalDeviceProperties props{};
@@ -382,8 +381,8 @@ static bool CreateContext(VkCtx& c) {
         ++c.nvidiaDeviceCount;
         if (!HasDeviceExt(p, "VK_NVX_binary_import") || !HasDeviceExt(p, "VK_NVX_image_view_handle")) continue;
 
-        std::string devUuidFmt;
-        std::string devUuidHex;
+        char devUuidFmt[64] = {};
+        char devUuidHex[33] = {};
         if (vkGetPhysicalDeviceProperties2) {
             VkPhysicalDeviceIDProperties idProps{};
             idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
@@ -391,31 +390,30 @@ static bool CreateContext(VkCtx& c) {
             props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             props2.pNext = &idProps;
             vkGetPhysicalDeviceProperties2(p, &props2);
-            devUuidFmt = FormatGpuUuid(idProps.deviceUUID);
-            NormalizeGpuUuid(devUuidFmt.c_str(), devUuidHex);
+            FormatGpuUuid(idProps.deviceUUID, devUuidFmt);
+            NormalizeGpuUuid(devUuidFmt, devUuidHex);
         }
 
         if (!firstCapable) {
             firstCapable = p;
-            firstCapableName = props.deviceName;
-            firstCapableUuid = devUuidFmt;
+            std::snprintf(firstCapableName, sizeof(firstCapableName), "%s", props.deviceName);
+            std::snprintf(firstCapableUuid, sizeof(firstCapableUuid), "%s", devUuidFmt);
         }
-        if (!c.physical && wantUuid && !devUuidHex.empty() && devUuidHex == wantUuidHex) {
+        if (!c.physical && wantUuid && devUuidHex[0] && std::strcmp(devUuidHex, wantUuidHex) == 0) {
             c.physical = p;
-            chosenUuid = devUuidFmt;
-            Log("[helper] device: %s (%s, matched DLSSNR_GPU_UUID)", props.deviceName, chosenUuid.c_str());
+            Log("[helper] device: %s (%s, matched DLSSNR_GPU_UUID)", props.deviceName, devUuidFmt);
         }
     }
     if (!c.physical && firstCapable) {
         c.physical = firstCapable;
         if (wantUuid) {
             Log("[helper] DLSSNR_GPU_UUID=%s did not match an NVX-capable NVIDIA GPU; falling back to %s (%s)",
-                wantUuidRaw, firstCapableName.c_str(),
-                firstCapableUuid.empty() ? "uuid unavailable" : firstCapableUuid.c_str());
+                wantUuidRaw, firstCapableName,
+                firstCapableUuid[0] ? firstCapableUuid : "uuid unavailable");
+        } else if (firstCapableUuid[0]) {
+            Log("[helper] device: %s (%s)", firstCapableName, firstCapableUuid);
         } else {
-            Log("[helper] device: %s%s%s", firstCapableName.c_str(),
-                firstCapableUuid.empty() ? "" : " (",
-                firstCapableUuid.empty() ? "" : (firstCapableUuid + ")").c_str());
+            Log("[helper] device: %s", firstCapableName);
         }
     }
     if (!c.physical) { Log("[helper] no NVIDIA device with NVX exts"); return false; }

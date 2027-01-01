@@ -116,7 +116,7 @@ jobs:
     needs: [version]
     runs-on: ubuntu-latest
     container:
-      image: fedora:44
+      image: fedora:45
     steps:
       - uses: actions/checkout@v7
 
