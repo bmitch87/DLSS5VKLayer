@@ -224,6 +224,7 @@ struct VkCtx {
     size_t stagingSize = 0;
     bool opticalFlow = false;
     bool sync2 = false;
+    uint32_t nvidiaDeviceCount = 0;
     // Phase 5: the dma-buf exchange. This process owns both images that cross the boundary -- the
     // proxy it reads and the answer it writes -- and exports each as a dma-buf whose fd number it
     // names in the shared header. The layer takes its own reference through pidfd_getfd.
@@ -276,6 +277,33 @@ static bool HasDeviceExt(VkPhysicalDevice phys, const char* name) {
     vkEnumerateDeviceExtensionProperties(phys, nullptr, &count, props.data());
     for (auto& p : props) if (!std::strcmp(p.extensionName, name)) return true;
     return false;
+}
+
+static std::string FormatGpuUuid(const uint8_t uuid[VK_UUID_SIZE]) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf),
+                  "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                  uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
+                  uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
+    return buf;
+}
+
+static bool NormalizeGpuUuid(const char* raw, std::string& outHex) {
+    if (!raw || !*raw) return false;
+    std::string s(raw);
+    if (s.size() >= 4 && (s[0] == 'G' || s[0] == 'g') && (s[1] == 'P' || s[1] == 'p') &&
+        (s[2] == 'U' || s[2] == 'u') && s[3] == '-') {
+        s.erase(0, 4);
+    }
+    outHex.clear();
+    outHex.reserve(32);
+    for (char ch : s) {
+        if (ch == '-' || ch == ' ' || ch == '\t') continue;
+        if (ch >= 'A' && ch <= 'F') ch = char(ch - 'A' + 'a');
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+        outHex.push_back(ch);
+    }
+    return outHex.size() == 32;
 }
 
 static bool CreateContext(VkCtx& c) {
@@ -334,14 +362,61 @@ static bool CreateContext(VkCtx& c) {
     vkEnumeratePhysicalDevices(c.instance, &devCount, nullptr);
     std::vector<VkPhysicalDevice> phys(devCount);
     vkEnumeratePhysicalDevices(c.instance, &devCount, phys.data());
+
+    const char* wantUuidRaw = getenv("DLSSNR_GPU_UUID");
+    std::string wantUuidHex;
+    const bool wantUuid = wantUuidRaw && *wantUuidRaw && NormalizeGpuUuid(wantUuidRaw, wantUuidHex);
+    if (wantUuidRaw && *wantUuidRaw && !wantUuid) {
+        Log("[helper] ignoring invalid DLSSNR_GPU_UUID='%s'", wantUuidRaw);
+    }
+
+    VkPhysicalDevice firstCapable = VK_NULL_HANDLE;
+    std::string firstCapableName;
+    std::string firstCapableUuid;
+    std::string chosenUuid;
+    c.nvidiaDeviceCount = 0;
     for (auto p : phys) {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(p, &props);
         if (props.vendorID != 0x10DE) continue;
+        ++c.nvidiaDeviceCount;
         if (!HasDeviceExt(p, "VK_NVX_binary_import") || !HasDeviceExt(p, "VK_NVX_image_view_handle")) continue;
-        c.physical = p;
-        Log("[helper] device: %s", props.deviceName);
-        break;
+
+        std::string devUuidFmt;
+        std::string devUuidHex;
+        if (vkGetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceIDProperties idProps{};
+            idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            VkPhysicalDeviceProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &idProps;
+            vkGetPhysicalDeviceProperties2(p, &props2);
+            devUuidFmt = FormatGpuUuid(idProps.deviceUUID);
+            NormalizeGpuUuid(devUuidFmt.c_str(), devUuidHex);
+        }
+
+        if (!firstCapable) {
+            firstCapable = p;
+            firstCapableName = props.deviceName;
+            firstCapableUuid = devUuidFmt;
+        }
+        if (!c.physical && wantUuid && !devUuidHex.empty() && devUuidHex == wantUuidHex) {
+            c.physical = p;
+            chosenUuid = devUuidFmt;
+            Log("[helper] device: %s (%s, matched DLSSNR_GPU_UUID)", props.deviceName, chosenUuid.c_str());
+        }
+    }
+    if (!c.physical && firstCapable) {
+        c.physical = firstCapable;
+        if (wantUuid) {
+            Log("[helper] DLSSNR_GPU_UUID=%s did not match an NVX-capable NVIDIA GPU; falling back to %s (%s)",
+                wantUuidRaw, firstCapableName.c_str(),
+                firstCapableUuid.empty() ? "uuid unavailable" : firstCapableUuid.c_str());
+        } else {
+            Log("[helper] device: %s%s%s", firstCapableName.c_str(),
+                firstCapableUuid.empty() ? "" : " (",
+                firstCapableUuid.empty() ? "" : (firstCapableUuid + ")").c_str());
+        }
     }
     if (!c.physical) { Log("[helper] no NVIDIA device with NVX exts"); return false; }
     c.opticalFlow = HasDeviceExt(c.physical, VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
@@ -2912,7 +2987,14 @@ int main() {
     // own record of the process says otherwise, and Wine can read it like any file.
     {
         const char* env = getenv("DLSSNR_DMABUF");
-        const bool want = !(env && !_stricmp(env, "0"));
+        const bool forcedOff = env && !std::strcmp(env, "0");
+        const bool forcedOn = env && !std::strcmp(env, "1");
+        const bool multiNvidia = ns.vk.nvidiaDeviceCount > 1;
+        const bool want = forcedOn || (!forcedOff && !multiNvidia);
+        if (multiNvidia && !forcedOn && !forcedOff) {
+            Log("[fd] %u NVIDIA GPUs detected; disabling dma-buf by default (set DLSSNR_DMABUF=1 to force)",
+                ns.vk.nvidiaDeviceCount);
+        }
         if (want && vkGetMemoryFdKHR &&
             HasDeviceExt(ns.vk.physical, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
             HasDeviceExt(ns.vk.physical, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) {

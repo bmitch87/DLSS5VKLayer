@@ -445,7 +445,34 @@ Transport controls (read by both the layer and the helper):
 
 ```text
 DLSSNR_DMABUF=0               disable the dma-buf zero-copy transport (host copies instead)
+DLSSNR_DMABUF=1               force dma-buf even when multiple NVIDIA GPUs are present
+DLSSNR_PIPELINED=1            enable 1-frame present pipelining (overlaps helper eval with next frame)
+DLSSNR_GPU_UUID=<uuid>        pin dlssnr_helper.exe to a specific NVIDIA GPU UUID (dual-GPU setups)
 ```
+
+### Dual-GPU and Pipelining
+
+On systems with two NVIDIA GPUs, you can offload the neural helper onto the secondary GPU while the
+game renders on the primary GPU:
+
+```bash
+# Start the helper on the secondary GPU (find UUIDs via `nvidia-smi -L`)
+DLSSNR_GPU_UUID=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx dlssnr-helper start
+
+# Launch the game with 1-frame pipelining so both GPUs run in parallel
+VKLayer_DLSS5=1 DLSSNR_PIPELINED=1 ./your_game
+```
+
+Notes:
+
+- When more than one NVIDIA GPU is detected, both the layer and the helper automatically disable
+  dma-buf and use the shared-memory host transport so cross-GPU dma-buf imports are avoided. Set
+  `DLSSNR_DMABUF=1` explicitly if both processes run on the same GPU.
+- `DLSSNR_PIPELINED=1` is opt-in (default `0`) and adds one frame of presentation latency in
+  exchange for overlapping the helper's neural evaluation with the game's next frame. It also works
+  on single-GPU systems to overlap game CPU/GPU frame preparation with helper evaluation.
+- `dlssnr-helper start` clears `VKLayer_DLSS5`, `VKLAYER_DLSS5`, and `DLSSNR_ENABLE` in the helper
+  environment so the implicit layer never injects itself into `dlssnr_helper.exe`.
 
 Build:
 

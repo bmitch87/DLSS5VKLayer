@@ -105,6 +105,10 @@ class Composition {
     // Why not, when not. Empty while it is working.
     const char* Reason() const { return _reason.c_str(); }
 
+    // Double-buffered capture/encode slots for 1-frame pipelining (DLSSNR_PIPELINED=1).
+    // When pipelining is off, only slot 0 is allocated so default VRAM usage is unchanged.
+    static constexpr uint32_t kPipeSlots = 2;
+
     // Build or rebuild everything sized to this frame and this model resolution. Cheap and a no-op
     // when nothing has changed, so it is safe to call every present.
     // hdrProxy asks for the float16 HDR proxy: the crossing surfaces become R16G16B16A16_SFLOAT and
@@ -112,7 +116,17 @@ class Composition {
     // swapchain itself carries PQ. Both are honoured only while the device can hold a float16 proxy;
     // Prepare reports the decision it actually made through HdrProxyActive().
     bool Prepare(uint32_t width, uint32_t height, VkFormat swapchainFormat, const FrameSettings& s,
-                 bool linearHdr, bool hdrProxy = false, uint32_t hdrTransfer = 0);
+                 bool linearHdr, bool hdrProxy = false, uint32_t hdrTransfer = 0,
+                 bool pipeline = false);
+
+    // True when Prepare with the same arguments would drop and rebuild internal surfaces.
+    // Used by the pipelined present path to drain in-flight work before surfaces change.
+    bool NeedsRebuild(uint32_t width, uint32_t height, VkFormat swapchainFormat, const FrameSettings& s,
+                      bool linearHdr, bool hdrProxy = false, uint32_t hdrTransfer = 0,
+                      bool pipeline = false) const;
+
+    uint32_t SlotCount() const { return _slotCount; }
+    uint32_t LastCapturedSlot() const { return _lastCapturedSlot; }
 
     // The raster the model will work at, for a caller that has to size a transport before Prepare
     // runs. Same arithmetic Prepare uses, in one place so the two cannot disagree.
@@ -132,17 +146,31 @@ class Composition {
     // staging. Safe to call every present; buffers are rebuilt only when the mapping changes, and
     // only between frames (the caller must have waited for the previous frame's work).
     void SetTransport(void* inRegion, void* outRegion, size_t bytes);
+    bool TransportMatches(const void* inRegion, const void* outRegion, size_t bytes) const {
+        return inRegion == _transportIn && outRegion == _transportOut && bytes == _transportBytes;
+    }
 
-    // Leg 1. Leaves the proxy the model should see in the download buffer, and the swapchain image
-    // back in PRESENT_SRC_KHR so a caller that gives up after this still presents something valid.
-    bool RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s);
+    // Leg 1. Encodes the proxy into slot; when transferOut is true (sync path), also copies the
+    // proxy into the transport surface/buffer. Leaves the swapchain image back in PRESENT_SRC_KHR
+    // so a caller that gives up after this still presents something valid.
+    bool RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s,
+                       uint32_t slot = 0, bool transferOut = true);
+
+    // Pipelined transport exchange between leg 1 (curSlot) and leg 2 (previous slot): copies
+    // curSlot's proxy out to the transport surface/buffer, and when uploadModel is true loads the
+    // previous frame's model answer into _model (from dma-buf when uploadFromFd is true, or from
+    // _upload otherwise) so the helper can immediately reuse the shared transport for curSlot.
+    bool RecordTransferExchange(VkCommandBuffer cb, uint32_t curSlot, bool uploadModel,
+                                bool uploadFromFd = false);
 
     // The pixels leg 1 produced, and where the model's answer goes before leg 2.
     const void* ProxyPixels() const { return _download.mapped; }
     void* ModelPixels() { return _upload.mapped; }
 
-    // Leg 2. Composes and leaves the swapchain image holding the result, in PRESENT_SRC_KHR.
-    bool RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s);
+    // Leg 2. Composes slot and leaves the swapchain image holding the result, in PRESENT_SRC_KHR.
+    // When modelPreloaded is true, RecordTransferExchange already placed the answer into _model.
+    bool RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s,
+                       uint32_t slot = 0, bool modelPreloaded = false);
 
     // Whether a frame has ever been captured from the swapchain.
     //
@@ -204,8 +232,9 @@ class Composition {
     // Called after leg 2's fence, when the readback the compose recorded has landed.
     void WriteCapturedFrame();
 
-    // Called after leg 1's fence: turns the tile grid the meter wrote into a white point.
-    void ConsumeMeter();
+    // Called after leg 1's fence: turns the tile grid the meter wrote into a white point and
+    // latches the resolved value for the given pipeline slot.
+    void ConsumeMeter(uint32_t slot = 0);
 
     // What the meter settled on, or 0 when it has not taken a usable reading. For the interface, so
     // the number in use is visible rather than inferred.
@@ -251,6 +280,7 @@ class Composition {
     bool FormatSupportsBlit(VkFormat format) const;
     void CopyWholeImage(VkCommandBuffer cb, VkImage src, VkImageLayout srcLayout, VkImage dst,
                         VkImageLayout dstLayout, uint32_t w, uint32_t h);
+    void CopyProxyToDmaBuf(VkCommandBuffer cb, const Image& source);
 
     bool FormatSupportsStorage(VkFormat format) const;
     DlssNrConstants BaseConstants(const FrameSettings& s) const;
@@ -275,8 +305,17 @@ class Composition {
     bool _hdrProxy = false;
     uint32_t _hdrTransfer = 0;
     bool _haveModel = false;
+    uint32_t _slotCount = 0;
+    uint32_t _lastCapturedSlot = 0;
+    bool _slotCaptured[kPipeSlots] = {};
+    float _slotResolvedWhitePoint[kPipeSlots] = {};
+    bool _slotHasResolvedWhitePoint[kPipeSlots] = {};
 
-    Image _frame{}, _keep{}, _proxy{}, _work{}, _model{}, _composed{};
+    Image _frame[kPipeSlots]{};
+    Image _keep[kPipeSlots]{};
+    Image _proxy[kPipeSlots]{};
+    Image _work[kPipeSlots]{};
+    Image _model{}, _composed{};
 
     // Supersampling: the model works above the frame, so the proxy is enlarged on the way in and the
     // answer averaged back on the way out. _modelNative holds that average; without it the resolve
